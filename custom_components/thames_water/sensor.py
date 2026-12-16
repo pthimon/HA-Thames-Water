@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 import logging
 
 from .thameswater import MeterUsage, ThamesWater, meter_usage_lines_to_timeseries
@@ -67,6 +67,75 @@ def _generate_statistics_from_meter_usage(
         )
         for measurement in meter_usage_lines_to_timeseries(start, meter_usage.Lines)
     ]
+
+
+def _statistics_for_day(
+    day: date, meter_usage: MeterUsage, initial_reading: float
+) -> list[StatisticData]:
+    """Build statistics for a response to a single-day request.
+
+    Lines only carry an hour label, so the date has to come from the request.
+    Anything the conversion places on another day is dropped rather than
+    stored under a guessed date.
+    """
+    stats = _generate_statistics_from_meter_usage(
+        datetime.combine(day, time.min), meter_usage, initial_reading
+    )
+    kept = [s for s in stats if s["start"].date() == day]
+    if len(kept) != len(stats):
+        _LOGGER.warning(
+            "Dropped %d readings outside %s from a single-day response",
+            len(stats) - len(kept),
+            day,
+        )
+    return kept
+
+
+def _usage_from_sums(stats: list[StatisticData]) -> list[StatisticData]:
+    """Set each hour's usage to the change in meter reading since the last one.
+
+    The API's Usage field is unreliable after a gap in the meter's data (a
+    single-day request after a missed day reports ~100,000 L for the first
+    hour), whereas Read is the meter's own cumulative reading. The first
+    entry keeps its reported Usage, as there is nothing to compare it with.
+    """
+    for prev, cur in zip(stats, stats[1:]):
+        cur["state"] = cur["sum"] - prev["sum"]
+    return stats
+
+
+async def fetch_daily_usage(
+    thames_water: ThamesWater, meter_id, start_day: date, end_day: date
+) -> list[tuple[date, MeterUsage]]:
+    """Fetch hourly usage one day at a time, from start_day to end_day inclusive.
+
+    Multi-day requests can't be trusted: when the meter misses part of a day,
+    the remaining lines of two days look like one, and every later day in the
+    response would be dated a day early.
+    """
+    results = []
+    day = start_day
+    while day <= end_day:
+        dt = datetime.combine(day, time.min)
+        try:
+            meter_usage = await thames_water.get_meter_usage(meter_id, dt, dt)
+        except Exception:
+            _LOGGER.exception("Failed to fetch Thames Water data for %s", day)
+        else:
+            if meter_usage.Lines:
+                results.append((day, meter_usage))
+        day += timedelta(days=1)
+    return results
+
+
+def statistics_from_daily_usage(
+    daily_usage: list[tuple[date, MeterUsage]], initial_reading: float
+) -> list[StatisticData]:
+    """Convert per-day responses into one continuous list of statistics."""
+    stats = []
+    for day, meter_usage in daily_usage:
+        stats.extend(_statistics_for_day(day, meter_usage, initial_reading))
+    return _usage_from_sums(stats)
 
 
 def inject_statistics(hass: HomeAssistant, stats: list[StatisticData]) -> None:
@@ -138,20 +207,24 @@ class ThamesWaterSensor(SensorEntity):
 
     async def async_update(self):
         """Fetch data, build hourly statistics, and inject external statistics."""
-        end_dt = datetime.now() - timedelta(days=3)
-        start_dt = end_dt - timedelta(days=3)
+        end_day = (datetime.now() - timedelta(days=3)).date()
+        start_day = end_day - timedelta(days=3)
 
         thames_water = ThamesWater(
             email=self._username,
             password=self._password,
             account_number=self._account_number,
         )
-        meter_usage = await thames_water.get_meter_usage(
-            self._meter_id, start_dt, end_dt
+        daily_usage = await fetch_daily_usage(
+            thames_water, self._meter_id, start_day, end_day
         )
-        _LOGGER.info("Fetched %d historical entries", len(meter_usage.Lines))
+        _LOGGER.info(
+            "Fetched %d hourly entries over %d days",
+            sum(len(u.Lines) for _, u in daily_usage),
+            len(daily_usage),
+        )
 
-        if not meter_usage.Lines:
+        if not daily_usage:
             return
 
         initial_reading = self._hass.data[DOMAIN].get("initial_reading")
@@ -161,9 +234,9 @@ class ThamesWaterSensor(SensorEntity):
             )
             return
 
-        stats = _generate_statistics_from_meter_usage(
-            start_dt, meter_usage, initial_reading
-        )
-        self._attr_native_value = meter_usage.Lines[-1].Read - initial_reading
+        stats = statistics_from_daily_usage(daily_usage, initial_reading)
+        if not stats:
+            return
+        self._attr_native_value = stats[-1]["sum"]
 
         inject_statistics(self._hass, stats)

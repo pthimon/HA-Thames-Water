@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN
-from .sensor import _generate_statistics_from_meter_usage, inject_statistics
+from .sensor import fetch_daily_usage, inject_statistics, statistics_from_daily_usage
 from .thameswater import ThamesWater
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,64 +57,35 @@ def async_register_services(hass: HomeAssistant) -> None:
         )
         meter_id = entry_data["meter_id"]
 
-        all_stats = []
-        chunk_start = datetime.combine(start_date, datetime.min.time())
-        end_dt = datetime.combine(end_date, datetime.min.time())
+        _LOGGER.info("Fetching historical data from %s to %s", start_date, end_date)
+        daily_usage = await fetch_daily_usage(
+            thames_water, meter_id, start_date, end_date
+        )
+
         # Only derive the initial reading when none is set. Overwriting an
         # existing one would shift the baseline of every statistic after
         # start_date, leaving a step in the cumulative sum where the
         # backfilled range meets the existing data.
-        initial_reading_set = hass.data[DOMAIN].get("initial_reading") is not None
-
-        while chunk_start < end_dt:
-            chunk_end = min(chunk_start + timedelta(days=7), end_dt)
+        if daily_usage and hass.data[DOMAIN].get("initial_reading") is None:
+            first_line = daily_usage[0][1].Lines[0]
+            initial_reading = first_line.Read - first_line.Usage
             _LOGGER.info(
-                "Fetching historical data from %s to %s",
-                chunk_start.strftime("%Y-%m-%d"),
-                chunk_end.strftime("%Y-%m-%d"),
+                "Auto-setting initial reading to %s "
+                "(first Read=%s, first Usage=%s)",
+                initial_reading,
+                first_line.Read,
+                first_line.Usage,
             )
+            hass.data[DOMAIN]["initial_reading"] = initial_reading
 
-            try:
-                meter_usage = await thames_water.get_meter_usage(
-                    meter_id, chunk_start, chunk_end
-                )
-            except Exception:
-                _LOGGER.exception(
-                    "Failed to fetch data for %s to %s", chunk_start, chunk_end
-                )
-                chunk_start = chunk_end
-                continue
+            entity = hass.data[DOMAIN].get("initial_reading_entity")
+            if entity is not None:
+                await entity.async_set_native_value(initial_reading)
+                entity.async_write_ha_state()
 
-            if not meter_usage.Lines:
-                chunk_start = chunk_end
-                continue
-
-            if not initial_reading_set:
-                first_line = meter_usage.Lines[0]
-                initial_reading = first_line.Read - first_line.Usage
-                _LOGGER.info(
-                    "Auto-setting initial reading to %s "
-                    "(first Read=%s, first Usage=%s)",
-                    initial_reading,
-                    first_line.Read,
-                    first_line.Usage,
-                )
-                hass.data[DOMAIN]["initial_reading"] = initial_reading
-
-                entity = hass.data[DOMAIN].get("initial_reading_entity")
-                if entity is not None:
-                    await entity.async_set_native_value(initial_reading)
-                    entity.async_write_ha_state()
-
-                initial_reading_set = True
-
-            chunk_stats = _generate_statistics_from_meter_usage(
-                chunk_start,
-                meter_usage,
-                hass.data[DOMAIN]["initial_reading"],
-            )
-            all_stats.extend(chunk_stats)
-            chunk_start = chunk_end
+        all_stats = statistics_from_daily_usage(
+            daily_usage, hass.data[DOMAIN].get("initial_reading")
+        ) if daily_usage else []
 
         if not all_stats:
             _LOGGER.warning("No historical data found in the given date range")
