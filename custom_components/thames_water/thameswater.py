@@ -7,7 +7,7 @@ import datetime
 import asyncio
 import functools
 from typing import Optional, Literal
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
 import requests
 
@@ -37,6 +37,24 @@ class MeterUsage:
     IsExtraMonthConsumptionMessage: bool
     Lines: list[Line] = field(default_factory=list)
     AlertsValues: Optional[dict] = field(default_factory=dict)
+
+
+def _from_dict(cls, data: dict):
+    """Build a dataclass from an API dict, ignoring fields it doesn't declare.
+
+    Thames Water adds fields to its responses without notice (e.g.
+    ``continuousFlow`` on each line), which would otherwise make the
+    constructor raise TypeError.
+    """
+    known = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in data.items() if k in known})
+
+
+def parse_meter_usage(data: dict) -> MeterUsage:
+    """Parse the getSmartWaterMeterConsumptions JSON into a MeterUsage."""
+    data = dict(data)
+    data["Lines"] = [_from_dict(Line, line) for line in data.get("Lines") or []]
+    return _from_dict(MeterUsage, data)
 
 
 @dataclass
@@ -251,11 +269,7 @@ class ThamesWater:
         r = self.s.get(url, params=params, headers=headers)
         r.raise_for_status()
 
-        data = r.json()
-        if data['Lines'] is None:
-            data['Lines'] = []
-        data["Lines"] = [Line(**line) for line in data["Lines"]]
-        return MeterUsage(**data)
+        return parse_meter_usage(r.json())
 
     async def get_meter_usage(
         self,

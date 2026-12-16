@@ -9,6 +9,7 @@ from custom_components.thames_water.thameswater import (
     Measurement,
     MeterUsage,
     meter_usage_lines_to_timeseries,
+    parse_meter_usage,
 )
 
 
@@ -61,6 +62,47 @@ class TestMeterUsage:
         )
         assert usage.Lines == []
         assert usage.AlertsValues == {}
+
+
+def _api_response(lines):
+    return {
+        "IsError": False,
+        "IsDataAvailable": True,
+        "IsConsumptionAvailable": True,
+        "TargetUsage": 0,
+        "AverageUsage": 0,
+        "ActualUsage": 0,
+        "MyUsage": "0",
+        "AverageUsagePerPerson": 0,
+        "IsMO365Customer": False,
+        "IsMOPartialCustomer": False,
+        "IsMOCompleteCustomer": False,
+        "IsExtraMonthConsumptionMessage": False,
+        "Lines": lines,
+        "AlertsValues": {},
+    }
+
+
+class TestParseMeterUsage:
+    def test_ignores_unknown_line_fields(self):
+        data = _api_response([{
+            "Label": "0:00",
+            "Usage": 3.0,
+            "Read": 50.0,
+            "IsEstimated": False,
+            "MeterSerialNumberHis": "M1",
+            "continuousFlow": False,
+        }])
+        usage = parse_meter_usage(data)
+        assert usage.Lines == [Line("0:00", 3.0, 50.0, False, "M1")]
+
+    def test_ignores_unknown_top_level_fields(self):
+        data = _api_response([])
+        data["SomethingNew"] = 1
+        assert parse_meter_usage(data).Lines == []
+
+    def test_null_lines(self):
+        assert parse_meter_usage(_api_response(None)).Lines == []
 
 
 class TestMeterUsageLinesToTimeseries:
