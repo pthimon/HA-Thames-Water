@@ -6,6 +6,7 @@ Mocks all Home Assistant imports so tests can run without HA installed.
 import asyncio
 import datetime
 import sys
+import zoneinfo
 from types import ModuleType
 from unittest.mock import MagicMock
 
@@ -90,6 +91,19 @@ def _make_meter_usage(lines: list[Line]) -> MeterUsage:
     )
 
 
+LONDON = zoneinfo.ZoneInfo("Europe/London")
+
+
+def _local(dt):
+    """A statistic's start as naive Europe/London wall-clock time."""
+    return dt.astimezone(LONDON).replace(tzinfo=None)
+
+
+def _reading_day(st):
+    """The date of the reading a statistic came from (the end of its hour)."""
+    return (st["start"] + datetime.timedelta(hours=1)).astimezone(LONDON).date()
+
+
 class TestGenerateStatistics:
     def test_basic_statistics(self):
         """Stats should have usage as state and total-initial as sum."""
@@ -141,8 +155,9 @@ class TestGenerateStatistics:
 
         stats = _generate_statistics_from_meter_usage(start, meter_usage, 0)
 
-        assert stats[0]["start"].hour == 10
-        assert stats[1]["start"].hour == 11
+        # A reading labelled 10:00 covers 9:00-10:00 (BST on this date).
+        assert _local(stats[0]["start"]) == datetime.datetime(2024, 6, 15, 9)
+        assert _local(stats[1]["start"]) == datetime.datetime(2024, 6, 15, 10)
         assert stats[0]["start"].tzinfo is not None
 
 
@@ -214,11 +229,12 @@ class TestStatisticsFromDailyUsage:
 
         by_day = {}
         for st in stats:
-            by_day.setdefault(st["start"].date(), []).append(st)
+            by_day.setdefault(_reading_day(st), []).append(st)
         assert {d: len(v) for d, v in by_day.items()} == {
             D(2026, 11, 22): 24, D(2026, 11, 23): 1, D(2026, 11, 24): 23, D(2026, 11, 25): 24,
         }
-        assert by_day[D(2026, 11, 25)][0]["start"].hour == 0
+        # The 25th's 0:00 reading covers 23:00-0:00 on the 24th.
+        assert _local(by_day[D(2026, 11, 25)][0]["start"]) == datetime.datetime(2026, 11, 24, 23)
 
         # Sums follow the meter and never go backwards.
         sums = [st["sum"] for st in stats]
@@ -230,8 +246,38 @@ class TestStatisticsFromDailyUsage:
     def test_lines_spilling_past_the_day_are_dropped(self):
         lines = _day_lines(22, 23, 0) + _day_lines(0, 1, 20)  # wraps into the next day
         stats = statistics_from_daily_usage([(D(2026, 11, 22), _make_meter_usage(lines))], 0)
-        assert [st["start"].hour for st in stats] == [22, 23]
-        assert all(st["start"].date() == D(2026, 11, 22) for st in stats)
+        assert [_local(st["start"]).hour for st in stats] == [21, 22]
+        assert all(_reading_day(st) == D(2026, 11, 22) for st in stats)
+
+    def test_day_total_runs_midnight_to_midnight(self):
+        """Matches Thames Water's site: next day's 0:00 Read minus this day's.
+
+        Real 21/22 Nov 2026 figures: 0:00 reads 123369 and 123658, so the
+        21st used 289 L, including the 14 L logged at 0:00 on the 22nd.
+        """
+        day21 = (
+            [_make_line("0:00", 0, 123369)]
+            + _day_lines(1, 22, 123369)  # 10 L an hour, up to 123589
+            + [_make_line("23:00", 55, 123644)]
+        )
+        day22 = [_make_line("0:00", 14, 123658)] + _day_lines(1, 23, 123658)
+        stats = statistics_from_daily_usage(
+            [(D(2026, 11, 21), _make_meter_usage(day21)), (D(2026, 11, 22), _make_meter_usage(day22))], 0
+        )
+        on_21st = [st for st in stats if _local(st["start"]).date() == D(2026, 11, 21)]
+        # Hours starting 0:00-23:00 on the 21st: readings 1:00 on the 21st to 0:00 on the 22nd.
+        assert len(on_21st) == 24
+        assert on_21st[-1]["sum"] - 123369 == 289
 
     def test_empty(self):
         assert statistics_from_daily_usage([], 0) == []
+
+    def test_spring_clock_change_repeated_label(self):
+        """29 Mar 2026: Thames Water sends 24 lines for a 23-hour day, with 2:00 twice."""
+        lines = [_make_line("0:00", 9, 50028), _make_line("2:00", 0, 50028), _make_line("2:00", 0, 50028)]
+        lines += _day_lines(3, 23, 50028)
+        stats = statistics_from_daily_usage([(D(2026, 3, 29), _make_meter_usage(lines))], 0)
+        starts = [st["start"] for st in stats]
+        assert len(starts) == len(set(starts)) == 23
+        assert starts == sorted(starts)
+        assert stats[-1]["sum"] == lines[-1].Read

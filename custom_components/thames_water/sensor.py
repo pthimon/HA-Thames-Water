@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 import logging
 
-from .thameswater import MeterUsage, ThamesWater, meter_usage_lines_to_timeseries
+from .thameswater import (
+    Measurement,
+    MeterUsage,
+    ThamesWater,
+    meter_usage_lines_to_timeseries,
+)
 
 from homeassistant.components.recorder.models import (
     StatisticData,
@@ -55,16 +60,31 @@ async def async_setup_entry(
     return True
 
 
+def _statistic_from_measurement(
+    measurement: Measurement, initial_reading: float
+) -> StatisticData:
+    """Store a reading under the hour that ends at its label.
+
+    A line labelled "13:00" is the meter reading at 13:00, and its Usage is
+    what was used from 12:00 to 13:00: Thames Water's own daily totals run
+    from one day's 0:00 reading to the next day's. Statistics are keyed by
+    the start of the hour they cover, so that is an hour before the label.
+    The subtraction is done in UTC so it stays correct across clock changes.
+    """
+    reading_time = measurement.hour_start.astimezone(timezone.utc)
+    return StatisticData(
+        start=reading_time - timedelta(hours=1),
+        state=measurement.usage,
+        sum=measurement.total - initial_reading,
+    )
+
+
 def _generate_statistics_from_meter_usage(
     start: date, meter_usage: MeterUsage, initial_reading: float
 ) -> list[StatisticData]:
     """Convert meter usage lines into StatisticData entries."""
     return [
-        StatisticData(
-            start=measurement.hour_start,
-            state=measurement.usage,
-            sum=measurement.total - initial_reading,
-        )
+        _statistic_from_measurement(measurement, initial_reading)
         for measurement in meter_usage_lines_to_timeseries(start, meter_usage.Lines)
     ]
 
@@ -78,17 +98,17 @@ def _statistics_for_day(
     Anything the conversion places on another day is dropped rather than
     stored under a guessed date.
     """
-    stats = _generate_statistics_from_meter_usage(
-        datetime.combine(day, time.min), meter_usage, initial_reading
+    measurements = meter_usage_lines_to_timeseries(
+        datetime.combine(day, time.min), meter_usage.Lines
     )
-    kept = [s for s in stats if s["start"].date() == day]
-    if len(kept) != len(stats):
+    kept = [m for m in measurements if m.hour_start.date() == day]
+    if len(kept) != len(measurements):
         _LOGGER.warning(
             "Dropped %d readings outside %s from a single-day response",
-            len(stats) - len(kept),
+            len(measurements) - len(kept),
             day,
         )
-    return kept
+    return [_statistic_from_measurement(m, initial_reading) for m in kept]
 
 
 def _usage_from_sums(stats: list[StatisticData]) -> list[StatisticData]:
@@ -132,10 +152,14 @@ def statistics_from_daily_usage(
     daily_usage: list[tuple[date, MeterUsage]], initial_reading: float
 ) -> list[StatisticData]:
     """Convert per-day responses into one continuous list of statistics."""
-    stats = []
+    by_start: dict[datetime, StatisticData] = {}
     for day, meter_usage in daily_usage:
-        stats.extend(_statistics_for_day(day, meter_usage, initial_reading))
-    return _usage_from_sums(stats)
+        for stat in _statistics_for_day(day, meter_usage, initial_reading):
+            # On the spring clock change Thames Water pads the 23-hour day by
+            # repeating "2:00"; both map to the same hour. Read is cumulative,
+            # so the later line wins.
+            by_start[stat["start"]] = stat
+    return _usage_from_sums(sorted(by_start.values(), key=lambda s: s["start"]))
 
 
 def inject_statistics(hass: HomeAssistant, stats: list[StatisticData]) -> None:
