@@ -60,7 +60,11 @@ def async_register_services(hass: HomeAssistant) -> None:
         all_stats = []
         chunk_start = datetime.combine(start_date, datetime.min.time())
         end_dt = datetime.combine(end_date, datetime.min.time())
-        initial_reading_set = False
+        # Only derive the initial reading when none is set. Overwriting an
+        # existing one would shift the baseline of every statistic after
+        # start_date, leaving a step in the cumulative sum where the
+        # backfilled range meets the existing data.
+        initial_reading_set = hass.data[DOMAIN].get("initial_reading") is not None
 
         while chunk_start < end_dt:
             chunk_end = min(chunk_start + timedelta(days=7), end_dt)

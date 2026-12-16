@@ -44,7 +44,7 @@ Then, add the integration:
 
 After installing and adding the integration with your Thames Water credentials:
 
-1. **Backfill historical data** — Go to Settings > Developer Tools > Actions and call `thames_water.fill_historical_data` with a `start_date` (e.g. `2024-01-01`). This fetches all available historical data and **automatically sets the initial meter reading** from the earliest data point.
+1. **Backfill historical data** — Go to Settings > Developer Tools > Actions and call `thames_water.fill_historical_data` with a `start_date` (e.g. `2024-01-01`). This fetches all available historical data and, if the initial meter reading isn't set yet, **automatically sets it** from the earliest data point. An existing initial reading is kept, so you can safely backfill a gap later without shifting your statistics.
 2. **Check the initial reading** — The `number.thames_water_initial_meter_reading` entity should now show the meter reading at the start of your data. You can adjust it manually if needed.
 3. **(Optional) Set your tariff** — The `number.thames_water_cost_per_cubic_metre` entity defaults to £2.7346/m³ (Thames Water's standard rate). Update it if your tariff differs.
 4. **Add to Energy dashboard** — See the Energy Management section below.

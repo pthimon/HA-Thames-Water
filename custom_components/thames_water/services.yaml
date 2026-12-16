@@ -2,8 +2,8 @@ fill_historical_data:
   name: Fill Historical Data
   description: >-
     Fetches historical meter data from the Thames Water API and backfills
-    Home Assistant long-term statistics. Automatically sets the initial meter
-    reading from the earliest data point.
+    Home Assistant long-term statistics. If no initial meter reading is set,
+    sets it from the earliest data point; an existing one is kept.
   fields:
     start_date:
       name: Start Date
